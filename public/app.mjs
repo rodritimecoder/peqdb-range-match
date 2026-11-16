@@ -30,7 +30,7 @@ const TOGGLE_IDS = new Set([
   'bias-ie-smooth', 'bias-oe-sanity', 'bias-oe-smooth',
   'group-toggle', 'flat',
   'dock-ranking', 'dock-peq', 'dock-pinned',
-  'toggle-eq-overlay', 'toggle-target',
+  'toggle-eq-overlay', 'toggle-target', 'toggle-top5', 'toggle-solo',
 ]);
 
 const state = {
@@ -45,6 +45,8 @@ const state = {
   flattenDiamond: false,
   showTarget: true,
   showEqOverlay: true,
+  showTop5: true,
+  solo: false,
   refs: { peqdb: null, squig: null },
   ref: null,
   refPinnedId: null,
@@ -384,6 +386,10 @@ function syncOverlayUI() {
   setActive($('toggle-eq-overlay'), state.showEqOverlay);
   setLabel($('toggle-target'), `TARGET: ${state.showTarget ? 'ON' : 'OFF'}`);
   setActive($('toggle-target'), state.showTarget);
+  setLabel($('toggle-top5'), `TOP 5: ${state.showTop5 ? 'ON' : 'OFF'}`);
+  setActive($('toggle-top5'), state.showTop5);
+  setLabel($('toggle-solo'), `SOLO: ${state.solo ? 'ON' : 'OFF'}`);
+  setActive($('toggle-solo'), state.solo);
 }
 
 function syncPresets() {
@@ -513,9 +519,7 @@ function selectRow(index) {
   state.activePinned = null;
   state.active = index;
   state.autoEq = state.results[index]?.autoEq ?? null;
-  $('rows').querySelectorAll('tr').forEach((tr) => {
-    tr.classList.toggle('active', Number(tr.dataset.index) === index);
-  });
+  highlightRow(index);
   renderPeqPanel();
   renderLegend();
   draw();
@@ -687,17 +691,34 @@ function renderLegend() {
   if (state.ref && state.showTarget) {
     parts.push(`<span><i style="background:${TOKENS.text}"></i>reference — ${escapeHtml(label(state.ref.entry))}${state.flattenDiamond ? ' (Diamond-relative)' : ''}</span>`);
   }
-  state.results.slice(0, 5).forEach((row, i) => {
-    parts.push(`<span><i style="background:${TOKENS.palette[i % TOKENS.palette.length]}"></i>${escapeHtml(row.group ? `${row.entry.model} median` : label(row.entry))} ${fmtNum(row.score)}</span>`);
-  });
   const active = currentRow();
+  const soloedRow = state.solo && !state.activePinned ? state.active : -1;
+  const itemClass = (soloed) => `legend__item${soloed ? ' is-active' : state.solo ? ' is-dimmed' : ''}`;
+  const rowIndices = state.results.slice(0, 5).map((_, i) => i);
+  if (state.active >= 0 && !rowIndices.includes(state.active)) rowIndices.push(state.active);
+  for (const idx of rowIndices) {
+    const row = state.results[idx];
+    if (!row) continue;
+    const color = TOKENS.palette[idx % TOKENS.palette.length];
+    const name = escapeHtml(row.group ? `${row.entry.model} median` : label(row.entry));
+    parts.push(`<span class="${itemClass(soloedRow === idx)}" role="button" tabindex="0" data-row="${idx}" title="Click to solo / unsolo"><i style="background:${color}"></i>${name} ${fmtNum(row.score)}</span>`);
+  }
   if (active?.autoEq && state.showEqOverlay) {
     parts.push(`<span><i style="background:${TOKENS.yellow}"></i>AutoEQ ${active.autoEq.filters.length}f ${fmtNum(active.autoEq.stats.rms)}</span>`);
   }
+  const pinnedIndices = [];
   state.pinned.forEach((p, index) => {
-    if (!p.overlay) return;
-    parts.push(`<span><i style="background:${pinnedColor(index)}"></i>${escapeHtml(p.name)}${p.autoEq && state.showEqOverlay ? ' · EQ' : ''}</span>`);
+    if (p.overlay) pinnedIndices.push(index);
   });
+  if (state.activePinned && !pinnedIndices.some((index) => state.pinned[index].id === state.activePinned)) {
+    const index = state.pinned.findIndex((p) => p.id === state.activePinned);
+    if (index >= 0) pinnedIndices.push(index);
+  }
+  for (const index of pinnedIndices) {
+    const p = state.pinned[index];
+    const soloed = state.solo && state.activePinned === p.id;
+    parts.push(`<span class="${itemClass(soloed)}" role="button" tabindex="0" data-pinned="${escapeAttr(p.id)}" title="Click to solo / unsolo"><i style="background:${pinnedColor(index)}"></i>${escapeHtml(p.name)}${p.autoEq && state.showEqOverlay ? ' · EQ' : ''}</span>`);
+  }
   $('legend').innerHTML = parts.join('');
   renderFit(active);
 }
@@ -732,10 +753,16 @@ function draw() {
   const diamond = state.flattenDiamond ? diamondGrid(anchorHz) : null;
   const ref = state.ref ? currentRef() : null;
   const active = currentRow();
-  const top = state.results.slice(0, 5);
-  const shown = active && !top.includes(active) ? [...top, active] : top;
-  const overlayPinned = state.pinned.filter((p) => p.overlay && p.id !== state.refPinnedId);
+  const soloPinned = state.solo && active?.pinned ? active.pinned : null;
+  const top = state.solo ? [] : state.showTop5 ? state.results.slice(0, 5) : [];
+  const shown = state.solo
+    ? active && !active.pinned ? [active] : []
+    : active && !active.pinned && !top.includes(active) ? [...top, active] : top;
+  const overlayPinned = state.solo
+    ? []
+    : state.pinned.filter((p) => p.overlay && p.id !== state.refPinnedId);
   const pinnedCurves = new Map();
+  if (soloPinned) pinnedCurves.set(soloPinned.id, shiftedCurve(soloPinned.grid, anchorHz, diamond));
   for (const p of overlayPinned) pinnedCurves.set(p.id, shiftedCurve(p.grid, anchorHz, diamond));
 
   const curves = [];
@@ -834,6 +861,11 @@ function draw() {
     const isActive = row === active;
     stroke(row.curve, color, isActive ? 3 : 1.8, []);
   });
+
+  if (soloPinned) {
+    const color = pinnedColor(state.pinned.indexOf(soloPinned));
+    stroke(pinnedCurves.get(soloPinned.id), color, 3, []);
+  }
 
   for (const p of overlayPinned) {
     const color = pinnedColor(state.pinned.indexOf(p));
@@ -1506,6 +1538,10 @@ function restoreActive(keepKey, keepPinned) {
     state.activePinned = null;
     state.active = keepKey ? state.results.findIndex((row) => rowKey(row) === keepKey) : -1;
   }
+  if (state.solo && !currentRow() && state.results.length) {
+    state.activePinned = null;
+    state.active = 0;
+  }
   state.autoEq = currentRow()?.autoEq ?? null;
 }
 
@@ -1878,6 +1914,69 @@ function toggleFlatten() {
   run();
 }
 
+function highlightRow(index) {
+  $('rows').querySelectorAll('tr').forEach((tr) => {
+    tr.classList.toggle('active', index >= 0 && Number(tr.dataset.index) === index);
+  });
+}
+
+function toggleSolo() {
+  state.solo = !state.solo;
+  if (state.solo && !currentRow()) {
+    if (state.results.length > 0) {
+      state.activePinned = null;
+      state.active = 0;
+      highlightRow(0);
+    } else {
+      state.activePinned = state.pinned.find((p) => p.overlay)?.id ?? state.pinned[0]?.id ?? null;
+      state.active = -1;
+      highlightRow(-1);
+    }
+    state.autoEq = currentRow()?.autoEq ?? null;
+    renderPeqPanel();
+  }
+  syncOverlayUI();
+  renderLegend();
+  draw();
+}
+
+function pickLegendItem(el) {
+  const rowAttr = el.dataset.row;
+  if (rowAttr != null) {
+    const idx = Number(rowAttr);
+    if (!state.results[idx]) return;
+    if (state.solo && !state.activePinned && state.active === idx) {
+      state.solo = false;
+      syncOverlayUI();
+      renderLegend();
+      draw();
+      return;
+    }
+    state.solo = true;
+    syncOverlayUI();
+    selectRow(idx);
+    return;
+  }
+  const id = el.dataset.pinned;
+  if (!id) return;
+  if (state.solo && state.activePinned === id) {
+    state.solo = false;
+    syncOverlayUI();
+    renderLegend();
+    draw();
+    return;
+  }
+  state.solo = true;
+  state.activePinned = id;
+  state.active = -1;
+  highlightRow(-1);
+  state.autoEq = currentRow()?.autoEq ?? null;
+  syncOverlayUI();
+  renderPeqPanel();
+  renderLegend();
+  draw();
+}
+
 function wireControls() {
   on($('tab-peqdb'), () => switchDs('peqdb'));
   on($('tab-squig'), () => switchDs('squig'));
@@ -1912,6 +2011,27 @@ function wireControls() {
     syncOverlayUI();
     renderLegend();
     draw();
+  });
+  on($('toggle-top5'), () => {
+    state.showTop5 = !state.showTop5;
+    syncOverlayUI();
+    renderLegend();
+    draw();
+  });
+  on($('toggle-solo'), toggleSolo);
+
+  const legend = $('legend');
+  legend.addEventListener('click', (event) => {
+    const item = event.target.closest('[data-row], [data-pinned]');
+    if (item) pickLegendItem(item);
+  });
+  legend.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const item = event.target.closest('[data-row], [data-pinned]');
+    if (!item) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pickLegendItem(item);
   });
 
   document.querySelectorAll('.presets .ctl[data-lo]').forEach((chip) => {
@@ -2062,6 +2182,9 @@ function wireControls() {
     } else if (key === 'o') {
       event.preventDefault();
       setCategory('OE');
+    } else if (key === 's') {
+      event.preventDefault();
+      toggleSolo();
     }
   });
 
@@ -2124,6 +2247,8 @@ function applyDeepLinks() {
   state.group = params.get('group') === '1';
   if (params.has('minn')) state.minN = Math.max(1, Number(params.get('minn')) || 1);
   state.flattenDiamond = params.get('flat') === '1';
+  if (params.has('top5')) state.showTop5 = params.get('top5') !== '0';
+  if (params.has('solo')) state.solo = params.get('solo') === '1';
 }
 
 function syncAllUI() {
