@@ -523,6 +523,10 @@ function selectRow(index) {
   if (row && !row.autoEq) ensureRowAutoEq(row);
 }
 
+function pinnedColor(index) {
+  return TOKENS.palette[(index + 2) % TOKENS.palette.length];
+}
+
 function renderPinnedList() {
   const wrap = $('pinned-list');
   wrap.innerHTML = '';
@@ -533,7 +537,7 @@ function renderPinnedList() {
     chip.setAttribute('tabindex', '0');
     chip.setAttribute('aria-pressed', pinned.overlay ? 'true' : 'false');
     chip.dataset.id = pinned.id;
-    chip.title = 'Click to toggle this curve on the plot';
+    chip.title = `${pinned.name} — click to toggle this curve on the plot`;
     const labelEl = document.createElement('span');
     labelEl.className = 'ctl__label';
     labelEl.textContent = pinned.name;
@@ -586,10 +590,11 @@ function renderPinnedTable() {
   const thead = document.createElement('thead');
   thead.innerHTML = '<tr><th>Name</th><th>Raw RMSE</th><th>Mode Score</th><th>2k-10k RMS</th><th>Max Boost</th><th>Max Q</th><th>Fight Pairs</th><th>Actions</th></tr>';
   const tbody = document.createElement('tbody');
-  state.pinned.forEach((pinned) => {
+  state.pinned.forEach((pinned, index) => {
     const m = pinnedMetrics(pinned, ref, band);
     const tr = document.createElement('tr');
     tr.dataset.id = pinned.id;
+    const color = pinnedColor(index);
     const action = (act, text, color) =>
       `<span class="ctl" role="button" tabindex="0" data-act="${act}" data-id="${escapeAttr(pinned.id)}" style="min-height:20px;padding:0 4px;color:${color}"><span class="ctl__label">${text}</span></span>`;
     const actions = [
@@ -598,7 +603,7 @@ function renderPinnedTable() {
       action('inspect', 'INSPECT PEQ', 'var(--yellow)'),
       action('remove', 'REMOVE', 'var(--pink)'),
     ].join(' ');
-    tr.innerHTML = `<td class="name">${escapeHtml(pinned.name)}</td>
+    tr.innerHTML = `<td class="name" title="${escapeAttr(pinned.name)}"><span class="thumb" style="background:${color}"></span>${escapeHtml(pinned.name)}</td>
       <td>${fmtNum(m.raw, 3)}</td>
       <td><span class="score">${fmtNum(m.score, 3)}</span></td>
       <td>${fmtNum(m.mid)}</td>
@@ -689,8 +694,9 @@ function renderLegend() {
   if (active?.autoEq && state.showEqOverlay) {
     parts.push(`<span><i style="background:${TOKENS.yellow}"></i>AutoEQ ${active.autoEq.filters.length}f ${fmtNum(active.autoEq.stats.rms)}</span>`);
   }
-  state.pinned.filter((p) => p.overlay).forEach((p) => {
-    parts.push(`<span><i style="background:${TOKENS.violet}"></i>${escapeHtml(p.name)}${p.autoEq && state.showEqOverlay ? ' · EQ' : ''}</span>`);
+  state.pinned.forEach((p, index) => {
+    if (!p.overlay) return;
+    parts.push(`<span><i style="background:${pinnedColor(index)}"></i>${escapeHtml(p.name)}${p.autoEq && state.showEqOverlay ? ' · EQ' : ''}</span>`);
   });
   $('legend').innerHTML = parts.join('');
   renderFit(active);
@@ -830,9 +836,10 @@ function draw() {
   });
 
   for (const p of overlayPinned) {
-    stroke(pinnedCurves.get(p.id), TOKENS.violet, 1.2, []);
+    const color = pinnedColor(state.pinned.indexOf(p));
+    stroke(pinnedCurves.get(p.id), color, 1.5, []);
     if (p.autoEq && state.showEqOverlay) {
-      stroke(p.autoEq.stats.corrected ?? correctedCurve(pinnedCurves.get(p.id), p.autoEq.filters, p.autoEq.amp), TOKENS.pink, 1.6, [5, 4]);
+      stroke(p.autoEq.stats.corrected ?? correctedCurve(pinnedCurves.get(p.id), p.autoEq.filters, p.autoEq.amp), color, 2.2, [5, 4]);
     }
   }
 
@@ -1298,6 +1305,7 @@ function finishIdle() {
 async function run() {
   if (state.busy) {
     state.queuedRun = true;
+    runSeq++;
     return;
   }
   const band = readBand();
@@ -1334,7 +1342,7 @@ async function run() {
   $('status').textContent = eqMode ? `EQ ${bands}B · stage 1 pre-screen…` : 'scoring…';
   $('autoeq-status').textContent = '';
   if (eqMode) setConductor('thinking');
-  await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
 
   const t0 = performance.now();
   const rows = [];
@@ -1864,6 +1872,9 @@ function toggleFlatten() {
   state.flattenDiamond = !state.flattenDiamond;
   syncFlattenUI();
   updateHint();
+  renderPinnedTable();
+  renderLegend();
+  draw();
   run();
 }
 
