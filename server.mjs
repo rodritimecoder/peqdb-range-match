@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { cpus } from 'node:os';
 import { dirname, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractTargets } from './lib/targets.mjs';
@@ -167,6 +168,35 @@ function runAutoEq(input, smooth, filters, steps) {
   });
 }
 
+function curveBuffer(dst, src) {
+  const input = Buffer.alloc(384 * 4 * 2);
+  for (let k = 0; k < 384; k++) {
+    input.writeFloatLE(dst[k], k * 4);
+    input.writeFloatLE(src[k], 384 * 4 + k * 4);
+  }
+  return input;
+}
+
+function finiteCurve(value, size = 384) {
+  if (!Array.isArray(value) || value.length !== size) return false;
+  for (let i = 0; i < size; i++) if (!Number.isFinite(value[i])) return false;
+  return true;
+}
+
+async function pool(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 function json(res, value, code = 200) {
   const body = JSON.stringify(value);
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
@@ -220,6 +250,39 @@ const server = createServer(async (req, res) => {
       const t0 = Date.now();
       const result = await runAutoEq(input, smooth, filters, steps);
       return json(res, { ...result, ms: Date.now() - t0 });
+    }
+
+    if (path === '/api/autoeq-batch') {
+      if (req.method !== 'POST') return json(res, { error: 'POST required' }, 405);
+      if (!(await exists(AUTO_EQ))) return json(res, { error: 'autoeq not built', build: 'npm run build:autoeq' }, 503);
+      let body;
+      try {
+        body = JSON.parse((await readBody(req, 2 * 1024 * 1024)).toString('utf8'));
+      } catch (err) {
+        return json(res, { error: `invalid request body: ${err.message ?? err}` }, 400);
+      }
+      if (!body || typeof body !== 'object') return json(res, { error: 'body must be a JSON object' }, 400);
+      const { dst, items } = body;
+      if (!finiteCurve(dst)) return json(res, { error: 'dst must be a 384-point array of finite numbers' }, 400);
+      if (!Array.isArray(items) || items.length < 1 || items.length > 200)
+        return json(res, { error: 'items must be an array of 1..200 entries' }, 400);
+      for (const item of items)
+        if (!item || typeof item !== 'object' || !('id' in item) || !finiteCurve(item.src))
+          return json(res, { error: 'each item needs an id and a 384-point src array of finite numbers' }, 400);
+      const smooth = ['i', 'o', 'x'].includes(body.smooth) ? body.smooth : 'x';
+      const filters = Math.max(2, Math.min(32, Number(body.filters) || 10));
+      const steps = Math.max(100, Math.min(20_000, Number(body.steps) || 2000));
+      const t0 = Date.now();
+      const concurrency = Math.min(Math.max(1, cpus().length), 16);
+      const results = await pool(items, concurrency, async (item) => {
+        try {
+          const r = await runAutoEq(curveBuffer(dst, item.src), smooth, filters, steps);
+          return { id: item.id, amp: r.amp, max: r.max, filters: r.filters };
+        } catch (err) {
+          return { id: item.id, error: String(err.message ?? err) };
+        }
+      });
+      return json(res, { results, ms: Date.now() - t0 });
     }
 
     if (path === '/api/squig-status') {

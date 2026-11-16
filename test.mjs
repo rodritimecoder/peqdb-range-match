@@ -1,6 +1,9 @@
 import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { anchor, averageChannels, bandIndices, decodeCurve, parseCurveText, scoreBand, FREQS, N } from './public/core.mjs';
-import { eqResidual, fitCurve, makeEqBank, roughness } from './public/eq.mjs';
+import { detectFilterFighting, eqResidual, fitCurve, makeEqBank, roughness, scoreAutoEqResult, screenEqCandidate } from './public/eq.mjs';
 import { correctedCurve, filterResponse, residualStats } from './public/autoeq.mjs';
 import { encodeRecord, phoneStems } from './build-squig.mjs';
 
@@ -174,5 +177,113 @@ for (const { phone, want } of stemCases) {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`phoneStems mismatch: ${JSON.stringify(got)} != ${JSON.stringify(want)}`);
 }
 console.log(`phoneStems: ${stemCases.length} schema shapes expanded correctly`);
+
+const tiltDev = Float64Array.from({ length: eqN }, (_, i) => (6 * i) / (eqN - 1));
+const tiltScreen = screenEqCandidate(tiltDev, eqBank, { from: ea });
+const tiltNaive = eqResidual(tiltDev, eqBank, { bands: 8, boost: 12, cut: 14, from: ea });
+const tiltNaiveScore = 0.5 * tiltNaive.rms + 0.5 * tiltNaive.p90;
+if (Math.abs(tiltScreen.mean - 3) > 1e-9) throw new Error('screenEqCandidate should report the pre-centering mean');
+if (Math.abs(tiltScreen.score - (0.5 * tiltScreen.rms + 0.5 * tiltScreen.p90)) > 1e-12)
+  throw new Error('screenEqCandidate score should be 0.5*rms + 0.5*p90');
+if (tiltScreen.bands < 1) throw new Error('screenEqCandidate should use its band budget on a broad tilt');
+if (!(tiltScreen.score < 0.6)) throw new Error(`broad 6 dB tilt should screen as a good candidate (got ${tiltScreen.score.toFixed(3)})`);
+if (!(tiltScreen.score < tiltNaiveScore)) throw new Error('centering should improve the broad-tilt score');
+console.log(`screen: broad 6 dB tilt mean ${tiltScreen.mean.toFixed(2)} dB -> ${tiltScreen.bands} bands, score ${tiltScreen.score.toFixed(3)} dB (uncentred ${tiltNaiveScore.toFixed(3)} dB)`);
+
+const fightingFilters = [
+  { type: 'PK', f0: 5743, gain: 13.4, q: 4.0 },
+  { type: 'PK', f0: 5748, gain: -11.6, q: 4.0 },
+];
+const fought = detectFilterFighting(fightingFilters);
+if (fought.fightPairs.length !== 1) throw new Error('a near-coincident opposing PK pair should flag exactly one fight');
+if (!(fought.fightScore > 2.5)) throw new Error('opposing +13.4 / -11.6 dB at the same frequency should fight hard');
+const separated = detectFilterFighting([{ type: 'PK', f0: 100, gain: 4, q: 1 }, { type: 'PK', f0: 5748, gain: -4, q: 1 }]);
+if (separated.fightPairs.length !== 0 || separated.fightScore !== 0)
+  throw new Error('well-separated opposing filters should not fight');
+const sameSign = detectFilterFighting([{ type: 'PK', f0: 5743, gain: 4, q: 4 }, { type: 'PK', f0: 5748, gain: 3, q: 4 }]);
+if (sameSign.fightPairs.length !== 0 || sameSign.fightScore !== 0) throw new Error('same-sign neighbours should not fight');
+console.log(`fighting: 5743 Hz +13.4 / 5748 Hz -11.6 Q4 -> ${fought.fightPairs.length} pair, score ${fought.fightScore.toFixed(2)}; separated -> ${separated.fightScore}`);
+
+const scoreRef = new Float32Array(N);
+for (let k = 0; k < N; k++) scoreRef[k] = Math.sin(Math.log2(FREQS[k]) * 2) * 2.5;
+const cleanFilters = [
+  { type: 'PK', f0: 120, gain: 4.5, q: 0.9 },
+  { type: 'PK', f0: 3000, gain: -5.5, q: 1.6 },
+  { type: 'PK', f0: 9000, gain: 2.5, q: 1.2 },
+];
+const cleanResponse = correctedCurve(new Float32Array(N), cleanFilters, 1.2);
+const cleanSrc = Float32Array.from(scoreRef, (v, k) => v - cleanResponse[k]);
+const cleanFit = scoreAutoEqResult({ ref: scoreRef, src: cleanSrc, filters: cleanFilters, amp: 1.2, cat: 'OE' });
+const fightingFit = scoreAutoEqResult({ ref: scoreRef, src: scoreRef, filters: fightingFilters, cat: 'OE' });
+if (!(cleanFit.rms < 1e-3)) throw new Error('the compensated LCD-5-like fit should reconstruct the reference');
+if (cleanFit.sanity.penalty !== 0) throw new Error('a clean moderate-Q fit should carry no sanity penalty');
+if (fightingFit.sanity.fightPairs.length !== 1) throw new Error('the JT7-like fit should expose its fighting pair');
+if (!(cleanFit.score < fightingFit.score)) throw new Error('oe-sanity must rank the clean fit below the fighting fit');
+if (!(fightingFit.score > 1)) throw new Error('fighting filters should score badly even when the response nearly cancels');
+if (Math.abs(fightingFit.maxBoost - 13.4) > 1e-9 || Math.abs(fightingFit.maxCut - 11.6) > 1e-9 || fightingFit.maxQ !== 4)
+  throw new Error('maxBoost / maxCut / maxQ should describe the filter set');
+const oeSanityExpected = 0.55 * fightingFit.weightedRms + 0.25 * fightingFit.p90 + 0.2 * fightingFit.sanity.penalty;
+if (Math.abs(fightingFit.score - oeSanityExpected) > 1e-9) throw new Error('oe-sanity weighting drifted');
+const oeSmoothFit = scoreAutoEqResult({ ref: scoreRef, src: scoreRef, filters: fightingFilters, bias: 'oe-smooth' });
+const oeSmoothExpected = 0.5 * oeSmoothFit.weightedRms + 0.3 * oeSmoothFit.p90 + 0.2 * oeSmoothFit.rough + 0.25 * oeSmoothFit.sanity.penalty;
+if (Math.abs(oeSmoothFit.score - oeSmoothExpected) > 1e-9) throw new Error('oe-smooth weighting drifted');
+const ieCatFit = scoreAutoEqResult({ ref: scoreRef, src: scoreRef, filters: fightingFilters, cat: 'IE' });
+if (ieCatFit.weightedRms !== ieCatFit.rms) throw new Error('only OE fits should treble-weight the RMS');
+if (!(cleanFit.rmsMid >= 0 && cleanFit.rmsHi >= 0 && Number.isFinite(cleanFit.rmsMid))) throw new Error('mid / treble split is not reported');
+console.log(`oe-sanity: clean ${cleanFit.score.toFixed(3)} < fighting ${fightingFit.score.toFixed(3)} (penalty ${fightingFit.sanity.penalty.toFixed(2)} = boost ${fightingFit.sanity.excessBoost.toFixed(2)} + narrow ${fightingFit.sanity.narrowBoost.toFixed(2)} + fight ${fightingFit.sanity.fightScore.toFixed(2)})`);
+
+const screenSmoothDev = Float64Array.from({ length: N }, (_, k) => Math.sin(k / 40) * 2);
+const screenJaggedDev = Float64Array.from({ length: N }, (_, k) => (k % 2 ? 1 : -1) * 2);
+const ieSmoothFit = scoreAutoEqResult({ ref: scoreRef, src: Float32Array.from(scoreRef, (v, k) => v + screenSmoothDev[k]), filters: [], bias: 'ie-smooth' });
+const ieJaggedFit = scoreAutoEqResult({ ref: scoreRef, src: Float32Array.from(scoreRef, (v, k) => v + screenJaggedDev[k]), filters: [], bias: 'ie-smooth' });
+if (!(ieJaggedFit.rough > 2 * ieSmoothFit.rough)) throw new Error('roughness should separate combed from smooth residuals');
+if (!(ieJaggedFit.score > ieSmoothFit.score)) throw new Error('ie-smooth should penalise a rough residual');
+const ieSmoothExpected = 0.45 * ieJaggedFit.rms + 0.3 * ieJaggedFit.p90 + 0.25 * ieJaggedFit.rough + 0.35 * ieJaggedFit.sanity.penalty;
+if (Math.abs(ieJaggedFit.score - ieSmoothExpected) > 1e-9) throw new Error('ie-smooth weighting drifted');
+console.log(`ie-smooth: rough ${ieJaggedFit.rough.toFixed(2)} dB -> score ${ieJaggedFit.score.toFixed(3)} vs smooth ${ieSmoothFit.rough.toFixed(2)} dB -> ${ieSmoothFit.score.toFixed(3)}`);
+
+const autoEqBin = fileURLToPath(new URL('./bin/autoeq', import.meta.url));
+if (existsSync(autoEqBin)) {
+  const cliRef = new Float32Array(N);
+  const cliSrc = new Float32Array(N);
+  for (let k = 0; k < N; k++) {
+    const lf = Math.log2(FREQS[k] / 1000);
+    cliRef[k] = -3 * Math.exp(-0.5 * (lf / 1.4) ** 2) + 5 * Math.exp(-0.5 * ((lf - 1.9) / 0.35) ** 2) - 2 * Math.exp(-0.5 * ((lf - 2.6) / 0.8) ** 2);
+    cliSrc[k] = cliRef[k] - 5 * Math.exp(-0.5 * ((lf + 1.6) / 1.0) ** 2) + 6 * Math.exp(-0.5 * ((lf - 1.6) / 0.4) ** 2) - 4 * Math.exp(-0.5 * ((lf - 2.4) / 0.5) ** 2) + 1.5 * Math.sin(lf * 2.5);
+  }
+  const runCli = (count) => {
+    const input = Buffer.alloc(384 * 4 * 2);
+    for (let k = 0; k < N; k++) {
+      input.writeFloatLE(cliRef[k], k * 4);
+      input.writeFloatLE(cliSrc[k], 384 * 4 + k * 4);
+    }
+    const t0 = performance.now();
+    const proc = spawnSync(autoEqBin, ['o', String(count), '2000'], { input, maxBuffer: 1 << 20 });
+    const ms = performance.now() - t0;
+    if (proc.status !== 0) throw new Error(`autoeq ${count} filters exited ${proc.status}: ${proc.stderr}`);
+    const lines = proc.stdout.toString().trim().split('\n').filter(Boolean);
+    const [amp, max] = lines[0].trim().split(/\s+/).map(Number);
+    if (!Number.isFinite(amp) || !Number.isFinite(max)) throw new Error(`autoeq ${count} filters printed an invalid header`);
+    const filters = lines.slice(1).map((line) => {
+      const [type, f0, gain, q] = line.trim().split(/\s+/);
+      return { type, f0: Number(f0), gain: Number(gain), q: Number(q) };
+    });
+    if (filters.length !== count) throw new Error(`autoeq asked for ${count} filters, returned ${filters.length}`);
+    if (!filters.every((f) => Number.isFinite(f.f0) && Number.isFinite(f.gain) && Number.isFinite(f.q)))
+      throw new Error('autoeq returned a non-finite filter');
+    return { count, ms, ...scoreAutoEqResult({ ref: cliRef, src: cliSrc, filters, amp, cat: 'OE' }) };
+  };
+  const ten = runCli(10);
+  const twenty = runCli(20);
+  for (const run of [ten, twenty]) {
+    if (!Number.isFinite(run.score) || !Number.isFinite(run.weightedRms) || !Number.isFinite(run.sanity.penalty))
+      throw new Error(`autoeq ${run.count}-filter result did not score cleanly`);
+    if (!(run.score < 2)) throw new Error(`autoeq ${run.count}-filter fit scored too badly (${run.score.toFixed(3)})`);
+  }
+  if (!(twenty.rms <= ten.rms + 0.15)) throw new Error('20 AutoEQ filters should not fit clearly worse than 10');
+  console.log(`autoeq CLI: 10 filters ${ten.ms.toFixed(0)} ms -> score ${ten.score.toFixed(3)} (rms ${ten.rms.toFixed(3)}), 20 filters ${twenty.ms.toFixed(0)} ms -> score ${twenty.score.toFixed(3)} (rms ${twenty.rms.toFixed(3)}, maxQ ${twenty.maxQ.toFixed(2)})`);
+} else {
+  console.log('autoeq CLI: bin/autoeq not built — skipped (run "npm run build:autoeq")');
+}
 
 console.log('\nOK — decode, normalise, band, scoring, EQ fit, peak-aware score, AutoEQ biquad, sorting, parser, Diamond default, Flat Line, squig encoding and phone-book variants all verified');

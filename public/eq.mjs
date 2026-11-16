@@ -1,4 +1,5 @@
-import { FREQS, F_MAX, F_MIN, N } from './core.mjs';
+import { FREQS, F_MAX, F_MIN, N, indexOfFreq } from './core.mjs';
+import { correctedCurve } from './autoeq.mjs';
 
 const LOG2 = Float64Array.from(FREQS, Math.log2);
 const FILTERS = [];
@@ -92,6 +93,15 @@ export function eqResidual(dev, bank, { bands = 5, boost = 3, cut = 9, from = 0 
   };
 }
 
+export function screenEqCandidate(dev, bank, { bands = 8, boost = 12, cut = 14, from = 0 } = {}) {
+  let sum = 0;
+  for (let i = 0; i < dev.length; i++) sum += dev[i];
+  const mean = dev.length ? sum / dev.length : 0;
+  const centered = Float64Array.from(dev, (v) => v - mean);
+  const res = eqResidual(centered, bank, { bands, boost, cut, from });
+  return { ...res, mean, score: 0.5 * res.rms + 0.5 * res.p90 };
+}
+
 export function fitCurve(filters, from, to) {
   const out = new Float32Array(N);
   for (const { f, q, gain } of filters) {
@@ -123,4 +133,101 @@ export function roughness(dev, from, to) {
     sse += r * r;
   }
   return Math.sqrt(sse / (to - from + 1));
+}
+
+export function detectFilterFighting(filters, { maxOctaves = 0.35 } = {}) {
+  const pk = filters.filter((f) => f.type === 'PK' && f.f0 > 0);
+  const fightPairs = [];
+  let fightScore = 0;
+  for (let i = 0; i < pk.length; i++) {
+    for (let j = i + 1; j < pk.length; j++) {
+      const a = pk[i];
+      const b = pk[j];
+      if (!(a.gain * b.gain < 0)) continue;
+      const oct = Math.abs(Math.log2(a.f0 / b.f0));
+      if (!(oct < maxOctaves)) continue;
+      const penalty = Math.min(Math.abs(a.gain), Math.abs(b.gain)) * (1 - oct / maxOctaves) * 0.25;
+      fightScore += penalty;
+      fightPairs.push({ a, b, oct, penalty });
+    }
+  }
+  return { fightScore, fightPairs };
+}
+
+export function scoreAutoEqResult({ ref, src, filters, amp = 0, from = 0, to = N - 1, cat = 'OE', bias = 'oe-sanity' }) {
+  const corrected = correctedCurve(src, filters, amp);
+  const idx10k = indexOfFreq(10000);
+  const n = to - from + 1;
+  const corrDev = new Float64Array(N);
+  const abs = new Float64Array(Math.max(n, 0));
+  let sse = 0;
+  let over1 = 0;
+  let maxDev = 0;
+  let sseMid = 0;
+  let nMid = 0;
+  let sseHi = 0;
+  let nHi = 0;
+  for (let k = from; k <= to; k++) {
+    const d = corrected[k] - ref[k];
+    const v = Math.abs(d);
+    corrDev[k] = d;
+    abs[k - from] = v;
+    sse += d * d;
+    if (v > maxDev) maxDev = v;
+    if (v > 1) over1++;
+    if (k <= idx10k) {
+      sseMid += d * d;
+      nMid++;
+    } else {
+      sseHi += d * d;
+      nHi++;
+    }
+  }
+  const sorted = Array.from(abs).sort((x, y) => x - y);
+  const rms = Math.sqrt(sse / n);
+  const p90 = sorted[Math.floor(n * 0.9)];
+  const frac1 = over1 / n;
+  const rough = roughness(corrDev, from, to);
+
+  const split = cat === 'OE' && to > idx10k && from <= idx10k && nMid > 0 && nHi > 0;
+  const weightedRms = split ? Math.sqrt((sseMid + 0.35 * sseHi) / (nMid + 0.35 * nHi)) : rms;
+  const rmsMid = nMid ? Math.sqrt(sseMid / nMid) : rms;
+  const rmsHi = nHi ? Math.sqrt(sseHi / nHi) : 0;
+
+  let excessBoost = 0;
+  let narrowBoost = 0;
+  let maxBoost = 0;
+  let maxCut = 0;
+  let maxQ = 0;
+  for (const f of filters) {
+    if (f.gain > 6) excessBoost += (f.gain - 6) ** 2 * 0.04;
+    if (f.gain > 0 && f.q > 2.2) narrowBoost += (f.q - 2.2) * f.gain * 0.12;
+    maxBoost = Math.max(maxBoost, f.gain);
+    maxCut = Math.max(maxCut, -f.gain);
+    maxQ = Math.max(maxQ, f.q);
+  }
+  const { fightScore, fightPairs } = detectFilterFighting(filters);
+  const penalty = Math.min(8, excessBoost + narrowBoost + fightScore);
+
+  let score;
+  if (bias === 'ie-smooth') score = 0.45 * rms + 0.3 * p90 + 0.25 * rough + 0.35 * penalty;
+  else if (bias === 'oe-smooth') score = 0.5 * weightedRms + 0.3 * p90 + 0.2 * rough + 0.25 * penalty;
+  else score = 0.55 * weightedRms + 0.25 * p90 + 0.2 * penalty;
+
+  return {
+    score,
+    rms,
+    weightedRms,
+    rmsMid,
+    rmsHi,
+    p90,
+    frac1,
+    maxDev,
+    rough,
+    maxBoost,
+    maxCut,
+    maxQ,
+    sanity: { penalty, excessBoost, narrowBoost, fightScore, fightPairs },
+    corrected,
+  };
 }
