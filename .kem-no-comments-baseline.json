@@ -1,0 +1,13 @@
+{
+  "counts": {
+    "data/squig/cache/studio-app.js": 9,
+    "public/app.css": 14,
+    "public/sprites.js": 29,
+    "public/tokens.css": 25,
+    "vendor/autoeq-c/src/autoeq.c": 30,
+    "vendor/autoeq-c/src/biquad.c": 4,
+    "vendor/autoeq-c/src/init.c": 9,
+    "vendor/autoeq-c/src/lib.h": 4
+  },
+  "total": 124
+}
